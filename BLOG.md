@@ -18,7 +18,7 @@ a fast-moving API.
 
 We turned it into **Thicket**: a super-ingest + retrieval console with
 the same brushed-aluminum, amber-LED MMD3 interface as my transcoder
-[OpenTranscode](http://git.dcos.net/dcosnet/OpenTranscode) — because
+[OpenTranscode](https://github.com/dcosnet/OpenTranscode) — because
 the tool you actually use is the tool you actually enjoy opening.
 
 The name is the design brief. A thicket is dense, self-connected, and
@@ -136,7 +136,7 @@ surfaces.
 
 ---
 
-**Thicket** — AGPL-3.0-or-later — [git.dcos.net/dcosnet/Thicket](http://git.dcos.net/dcosnet/Thicket)
+**Thicket** — AGPL-3.0-or-later — [github.com/dcosnet/Thicket](https://github.com/dcosnet/Thicket)
 Jeremy Anderson — info@dcos.net — [dcos.net](https://dcos.net)
 
 ---

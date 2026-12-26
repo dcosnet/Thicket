@@ -6,6 +6,8 @@ text / source-and-config files into a destination of your choice,
 wrapped in the same retro-futuristic MMD3 console UI as OpenTranscode
 (brushed aluminum, amber LEDs, green phosphor log, rotary knobs).
 
+![Thicket console](ss.png)
+
 ```
                     ┌─▶ Obsidian vault ──▶ MinIO bucket*  ┐
 documents ──▶ notes │    (Markdown +         (s3:// URIs)  ├─▶ ingested-archive/
@@ -30,7 +32,7 @@ Vault notes always run — they are the product. Everything else stacks:
 
 | Piece | What it does | Needs |
 |---|---|---|
-| **Vault notes** *(always on)* | Normalized Markdown notes (YAML frontmatter: title, source file, optional `source_uri`, ingest timestamp, `brain/ingested` + `source/<ext>` tags) into the notes dir (default `<vault>/Ingested_Brain/`). PDFs get `## Page N` headings; EPUBs are chapter-split; code files render as language-tagged listings. `TARGET=obsidian` = notes only. | `python-slugify` |
+| **Vault notes** *(always on)* | Normalized Markdown notes (YAML frontmatter: title, source file as its path inside IN — so `a/README.md` and `b/README.md` get separate notes — optional `source_uri`, ingest timestamp, `brain/ingested` + `source/<ext>` tags) into the notes dir (default `<vault>/Ingested_Brain/`). PDFs get `## Page N` headings; EPUBs are chapter-split; code files render as language-tagged listings. `TARGET=obsidian` = notes only. | `python-slugify` |
 | **Vector index** *(a TARGET away)* | Structure-preserving contextual chunking, local ONNX embeddings (FastEmbed), exact-replacement indexing — the point count after N re-ingests equals the count after the first. Ten interchangeable targets (below). | `fastembed` + the target's library |
 | **Knowledge graph** *(optional)* | **LightRAG** (merged entity graph in `<vault>/.lightrag`, one Ollama pass per document) or **Graphify** (batch `graphify extract --backend ollama` → `graph.json`, `GRAPH_REPORT.md`, interactive `graph.html` in `<vault>/.graphify`). | engine package, Ollama |
 | **MinIO archive** *(optional)* | Originals uploaded to an S3-compatible bucket (key = input-tree path, idempotent); the note records `s3://bucket/key`. Open-source MinIO has no vector API — it is an archive stage, not a vector target. | `minio`, MinIO service |
@@ -55,7 +57,7 @@ across targets (verified by the live matrix).
 | `milvus` | embedded (Lite) | `pymilvus[milvus_lite]` | none | `.[milvus]` |
 | `weaviate` | service | `weaviate-client` | Weaviate container (8080/50051) | `.[weaviate]` |
 | `pgvector` | service | `psycopg` + `pgvector` | Postgres + pgvector (libpq env: `PG*`) | `.[pgvector]` |
-| `duckdb` | embedded | `duckdb` (+vss index, steps down to exact scan) | none | `.[duckdb]` |
+| `duckdb` | embedded | `duckdb` (vss index when installed locally, else exact scan) | none | `.[duckdb]` |
 | `sqlitevec` | embedded | `sqlite-vec` (vec0 tables) | none | `.[sqlitevec]` |
 | `mariadb` | service | `PyMySQL` | MariaDB 11.7+ (env: `MARIADB_*`) | `.[mariadb]` |
 
@@ -64,6 +66,8 @@ is one portable tree. Service targets read Unix-standard environments:
 `PGHOST`/`PGUSER`/`PGPASSWORD`/`PGDATABASE` (or `PGDSN`),
 `MARIADB_HOST`/`MARIADB_USER`/`MARIADB_PASSWORD`/`MARIADB_DATABASE`.
 `pip install -e ".[targets]"` installs every target extra at once.
+HOST/PORT apply to the two server targets; the port defaults to the
+target's own (qdrant 6333, weaviate 8080) unless `--port` is given.
 
 **Upgrading from 1.1.x:** points indexed before 1.2.0 lack the internal
 `doc_key`; the first re-ingest of each document cleans them up
@@ -71,10 +75,10 @@ automatically — or start a fresh collection name.
 
 ## AI filesystem layout awareness
 
-When the canonical `/mnt/AI` tree exists, Thicket adopts its corpus flow
-as defaults — zero configuration:
+When the `/mnt/AI` workstation tree exists, Thicket adopts its corpus
+flow as defaults — zero configuration:
 
-| Canonical path | Thicket role |
+| Path | Thicket role |
 |---|---|
 | `/mnt/AI/corpus/cold` | IN — incoming raw documents |
 | `/mnt/AI/corpus/hot` | VAULT — the active brain: notes + `.thicket/` vector data + graphs in one tree |
@@ -125,7 +129,10 @@ Ingestion preserves what makes technical documents useful:
 - **Knobs** — chunk size, chunk overlap, retrieval Top-K
 - **Retrieval strip** — **SEARCH** (semantic across the collection) and
   **ASK (SQL)** (natural language over SQL-backed targets via Vanna 2 +
-  the Ollama LLM); results land in the log
+  the Ollama LLM); results land in the log. ASK runs only single read
+  statements (SELECT / WITH / SHOW / EXPLAIN / DESCRIBE): anything that
+  could write is refused before it reaches the database. A read-only
+  database user is still the stronger boundary.
 - **Status footer** — live target + service readiness, updated the
   instant TARGET changes
 - **Transport** — `> INGEST`, `[] STOP` (cooperative), `~~ SCAN QUEUE`
@@ -145,13 +152,18 @@ scripts/bootstrap_sources.sh                  # add --force-source for
 /mnt/AI/tools/bin/thicket --dry-run           # native builds from git
 ```
 
+By default the native-heavy packages (PySide6, faiss, lancedb, duckdb,
+fastembed, psycopg) install as release wheels while their git checkouts
+are mirrored for audit; `--force-source` builds every package from its
+checkout. The script checks for git, gcc, make and python3 and stops
+with the missing list — it never installs system packages.
+
 The venv is created and owned by the bootstrap at
 `/mnt/AI/runtime/thicket-venv` — nothing is written inside the project
 checkout (`.gitignore` keeps it archive-clean). Plain pip path:
 
 ```bash
-# venv lives in the AI tree: /mnt/AI/runtime/thicket-venv
-true  # (scripts/bootstrap_sources.sh creates it)
+python3 -m venv /mnt/AI/runtime/thicket-venv    # or let the bootstrap create it
 /mnt/AI/runtime/thicket-venv/bin/pip install -e .                    # console only (PySide6)
 /mnt/AI/runtime/thicket-venv/bin/pip install -e ".[ingest]"          # + parsers, FastEmbed, qdrant
 /mnt/AI/runtime/thicket-venv/bin/pip install -e ".[targets]"         # + every vector target
@@ -242,19 +254,19 @@ Design invariants:
   Milvus Lite's embedded server is released so the next process can
   open the database.
 - **Step-down chains.** Qdrant `query_points`→`search`; LightRAG
-  bindings across API generations; DuckDB vss→exact scan; podman
-  rootless→`--network=host`.
+  bindings across API generations; DuckDB vss→exact scan.
 
 ## Development
 
 ```bash
-/mnt/AI/runtime/thicket-venv/bin/pip install -e ".[dev,targets,graph,graphify,ask,minio]"
-.venv/bin/pytest                              # 62 tests, no services needed
-QT_QPA_PLATFORM=offscreen \
-  .venv/bin/python scripts/smoke_gui.py       # headless GUI smoke + screenshot
-.venv/bin/python scripts/func_test.py         # LIVE matrix: every destination,
-                                              # engine, archive, ask — 18 checks
-/mnt/AI/runtime/thicket-venv/bin/python thicket.py --dry-run         # live readiness report
+V=/mnt/AI/runtime/thicket-venv/bin
+$V/pip install -e ".[dev,targets,graph,graphify,ask,minio]"
+$V/python -m pytest                       # unit tests, no services needed
+$V/python scripts/smoke_gui.py            # offscreen GUI: real notes-only ingest
+                                          # + screenshot (path as argument)
+$V/python scripts/func_test.py            # LIVE matrix: every destination,
+                                          # engine, archive, ask
+$V/python thicket.py --dry-run            # live readiness report
 ```
 
 Standards applied: PEP 8; SEI CERT practices (bounded reads, precise

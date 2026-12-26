@@ -1,4 +1,4 @@
-"""Vector store abstraction — one protocol, five open-source targets.
+"""Vector store abstraction — one protocol, ten open-source targets.
 
 Every target implements the same contract (``ensure_collection``,
 ``set_embedder``, ``replace_document``, ``search``) with the same
@@ -17,6 +17,11 @@ Targets:
   lancedb     embedded      lancedb (columnar, on-disk)
   faiss       file          faiss-cpu (IndexIDMap2 + JSON sidecar)
   milvus      embedded      pymilvus (Milvus Lite local database)
+  weaviate    service       weaviate-client (HTTP + gRPC to a server)
+  pgvector    service       psycopg + pgvector (Postgres, libpq env)
+  duckdb      embedded      duckdb (FLOAT[] columns, vss when installed)
+  sqlitevec   embedded      sqlite-vec (vec0 virtual table)
+  mariadb     service       PyMySQL (MariaDB 11.7+ VECTOR columns)
   ==========  ============  ==============================================
 
 Embedded/file targets keep their data under ``<data_dir>`` (the caller
@@ -45,6 +50,19 @@ from pathlib import Path
 from .chunker import Chunk
 
 UPSERT_BATCH = 64
+
+# Python module -> the pyproject extra that installs it.
+_MODULE_EXTRAS = {
+    "chromadb": "chroma", "lancedb": "lancedb", "faiss": "faiss",
+    "pymilvus": "milvus", "weaviate": "weaviate", "psycopg": "pgvector",
+    "duckdb": "duckdb", "sqlite_vec": "sqlitevec", "pymysql": "mariadb",
+}
+
+
+def _quote_ident(name: str) -> str:
+    """Double-quoted SQL identifier (embedded quotes doubled), so a
+    collection name never reaches DuckDB / SQLite as raw SQL."""
+    return '"' + name.replace('"', '""') + '"'
 
 
 class VectorStoreError(Exception):
@@ -138,8 +156,9 @@ class BaseVectorStore:
         try:
             return __import__(module)
         except ImportError as e:
+            extra = _MODULE_EXTRAS.get(module, module)
             raise VectorStoreError(
-                f"{module} not installed — run: pip install 'thicket[{module}]' "
+                f"{module} not installed — run: pip install 'thicket[{extra}]' "
                 f"or pick another vector target"
             ) from e
 
@@ -687,8 +706,9 @@ class PgVectorStore(BaseVectorStore):
 class DuckStore(BaseVectorStore):
     """DuckDB with FLOAT[dim] columns. Vectors are L2-normalized on
     write and query; ranking therefore equals cosine. The vss HNSW
-    extension loads when available and steps down to an exact scan
-    otherwise (exact is fine at personal-knowledge scale)."""
+    extension is loaded when it is already installed locally (Thicket
+    never downloads extensions); otherwise search is an exact scan,
+    which is fine at personal-knowledge scale."""
 
     def __init__(self, data_dir: Path, collection: str, dim: int,
                  log: Callable[[str], None] = lambda _msg: None):
@@ -697,16 +717,16 @@ class DuckStore(BaseVectorStore):
         import duckdb
         data_dir.mkdir(parents=True, exist_ok=True)
         self._db = duckdb.connect(str(data_dir / f"{collection}.duckdb"))
+        self._tbl = _quote_ident(collection)
         try:
-            self._db.execute("INSTALL vss")
             self._db.execute("LOAD vss")
         except Exception:
-            self._log("DuckDB vss extension unavailable — exact scan.")
+            self._log("DuckDB vss extension not installed — exact scan.")
 
     def ensure_collection(self) -> None:
         self._require_dimension()
         self._db.execute(
-            f'CREATE TABLE IF NOT EXISTS "{self.collection}" ('
+            f'CREATE TABLE IF NOT EXISTS {self._tbl} ('
             f'doc_key VARCHAR, embedding FLOAT[{self.dim}], payload JSON)'
         )
 
@@ -722,7 +742,7 @@ class DuckStore(BaseVectorStore):
         self.ensure_collection()
         key = doc_key(title, obsidian_rel_path)
         self._db.execute(
-            f'DELETE FROM "{self.collection}" WHERE doc_key = ?', [key])
+            f'DELETE FROM {self._tbl} WHERE doc_key = ?', [key])
         rows = [
             (key, vector,
              json.dumps(_payload(title, obsidian_rel_path, chunk, i)))
@@ -730,7 +750,7 @@ class DuckStore(BaseVectorStore):
             in enumerate(zip(chunks, self._normalize(self._vectors(chunks))))
         ]
         self._db.executemany(
-            f'INSERT INTO "{self.collection}" '
+            f'INSERT INTO {self._tbl} '
             f'VALUES (?, ?::FLOAT[{self.dim}], ?::JSON)', rows)
         return len(chunks)
 
@@ -742,7 +762,7 @@ class DuckStore(BaseVectorStore):
         q = (q / max(float(np.linalg.norm(q)), 1e-12)).tolist()
         rows = self._db.execute(
             f'SELECT payload, array_distance(embedding, '
-            f'?::FLOAT[{self.dim}]) AS d FROM "{self.collection}" '
+            f'?::FLOAT[{self.dim}]) AS d FROM {self._tbl} '
             f'ORDER BY d LIMIT ?', [q, limit]).fetchall()
         # Normalized L2 distance d satisfies cos = 1 - d²/2.
         return [{"score": 1.0 - float(d) ** 2 / 2.0,
@@ -770,14 +790,16 @@ class SqliteVecStore(BaseVectorStore):
         self._db.enable_load_extension(True)
         sqlite_vec.load(self._db)
         self._db.enable_load_extension(False)
+        self._vec_tbl = _quote_ident(f"vec_{collection}")
+        self._meta_tbl = _quote_ident(f"{collection}_meta")
 
     def ensure_collection(self) -> None:
         self._require_dimension()
         self._db.execute(
-            f'CREATE VIRTUAL TABLE IF NOT EXISTS "vec_{self.collection}" '
+            f'CREATE VIRTUAL TABLE IF NOT EXISTS {self._vec_tbl} '
             f'USING vec0(embedding float[{self.dim}])')
         self._db.execute(
-            f'CREATE TABLE IF NOT EXISTS "{self.collection}_meta" '
+            f'CREATE TABLE IF NOT EXISTS {self._meta_tbl} '
             f'(rowid INTEGER PRIMARY KEY, doc_key TEXT, payload TEXT)')
         self._db.commit()
 
@@ -789,23 +811,23 @@ class SqliteVecStore(BaseVectorStore):
         key = doc_key(title, obsidian_rel_path)
 
         stale = self._db.execute(
-            f'SELECT rowid FROM "{self.collection}_meta" WHERE doc_key = ?',
+            f'SELECT rowid FROM {self._meta_tbl} WHERE doc_key = ?',
             (key,)).fetchall()
         for (rowid,) in stale:
             self._db.execute(
-                f'DELETE FROM "vec_{self.collection}" WHERE rowid = ?',
+                f'DELETE FROM {self._vec_tbl} WHERE rowid = ?',
                 (rowid,))
             self._db.execute(
-                f'DELETE FROM "{self.collection}_meta" WHERE rowid = ?',
+                f'DELETE FROM {self._meta_tbl} WHERE rowid = ?',
                 (rowid,))
 
         for i, (chunk, vector) in enumerate(
                 zip(chunks, self._normalized(self._vectors(chunks)))):
             cur = self._db.execute(
-                f'INSERT INTO "vec_{self.collection}" (embedding) '
+                f'INSERT INTO {self._vec_tbl} (embedding) '
                 f'VALUES (?)', (self._vec.serialize_float32(vector),))
             self._db.execute(
-                f'INSERT INTO "{self.collection}_meta" VALUES (?, ?, ?)',
+                f'INSERT INTO {self._meta_tbl} VALUES (?, ?, ?)',
                 (cur.lastrowid, key,
                  json.dumps(_payload(title, obsidian_rel_path, chunk, i))))
         self._db.commit()
@@ -825,8 +847,8 @@ class SqliteVecStore(BaseVectorStore):
         q = (q / max(float(np.linalg.norm(q)), 1e-12)).tolist()
         rows = self._db.execute(
             f'SELECT m.payload, v.distance '
-            f'FROM "vec_{self.collection}" v '
-            f'JOIN "{self.collection}_meta" m ON m.rowid = v.rowid '
+            f'FROM {self._vec_tbl} v '
+            f'JOIN {self._meta_tbl} m ON m.rowid = v.rowid '
             f'WHERE v.embedding MATCH ? AND k = ? '
             f'ORDER BY v.distance',
             (self._vec.serialize_float32(q), limit)).fetchall()
@@ -970,8 +992,9 @@ class TargetSpec:
     key: str
     label: str                 # UI display label
     modules: tuple[str, ...]   # probe requirements
-    service: str | None        # live service required: "qdrant" | "postgres"
+    service: str | None        # live service required (probe key), or None
     factory: Callable[..., object]
+    default_port: int | None = None   # HOST/PORT targets only
 
 
 def _qdrant_factory(*, host: str, port: int, collection: str, dim: int,
@@ -998,7 +1021,7 @@ def _embedded_factory(store_cls):
 TARGETS: dict[str, TargetSpec] = {
     spec.key: spec for spec in (
         TargetSpec("qdrant", "Qdrant (service)", ("qdrant_client", "fastembed"),
-                   "qdrant", _qdrant_factory),
+                   "qdrant", _qdrant_factory, 6333),
         TargetSpec("chroma", "Chroma (embedded)", ("chromadb",), None,
                    _embedded_factory(ChromaStore)),
         TargetSpec("lancedb", "LanceDB (embedded)", ("lancedb",), None,
@@ -1008,7 +1031,7 @@ TARGETS: dict[str, TargetSpec] = {
         TargetSpec("milvus", "Milvus Lite (embedded)", ("pymilvus",), None,
                    _embedded_factory(MilvusStore)),
         TargetSpec("weaviate", "Weaviate (service)", ("weaviate",),
-                   "weaviate", _weaviate_factory),
+                   "weaviate", _weaviate_factory, 8080),
         TargetSpec("pgvector", "pgvector (Postgres)", ("psycopg", "pgvector"),
                    "postgres", _embedded_factory(PgVectorStore)),
         TargetSpec("duckdb", "DuckDB (embedded)", ("duckdb",), None,
@@ -1022,14 +1045,17 @@ TARGETS: dict[str, TargetSpec] = {
 
 
 def create_store(target: str, *, collection: str, dim: int,
-                 host: str = "localhost", port: int = 6333,
+                 host: str = "localhost", port: int | None = None,
                  data_dir: Path | None = None,
                  log: Callable[[str], None] = lambda _msg: None):
     """Build the store for *target* — the single dispatch point every
-    caller (pipeline, retrieval, tests) shares."""
+    caller (pipeline, retrieval, tests) shares. *port* None means the
+    target's default port."""
     spec = TARGETS.get(target)
     if spec is None:
         known = ", ".join(sorted(TARGETS))
         raise VectorStoreError(f"unknown vector target '{target}' — known: {known}")
+    if port is None:
+        port = spec.default_port or 0
     return spec.factory(host=host, port=port, collection=collection,
                         dim=dim, log=log, data_dir=data_dir)

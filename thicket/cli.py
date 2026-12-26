@@ -21,7 +21,6 @@ from __future__ import annotations
 
 import argparse
 import sys
-from pathlib import Path
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -58,17 +57,17 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--host", default="localhost",
-        help="Service host for service-backed targets (qdrant default "
-             "6333, weaviate 8080; qdrant target only)",
+        help="Service host for the service targets (qdrant, weaviate)",
     )
     parser.add_argument(
-        "--port", type=int, default=6333,
-        help="Service port for service-backed targets (qdrant 6333, "
-             "weaviate 8080)",
+        "--port", type=int, default=None,
+        help="Service port for the service targets (default: qdrant "
+             "6333, weaviate 8080)",
     )
     parser.add_argument(
         "--collection", default="second_brain",
-        help="Qdrant collection name (default: second_brain)",
+        help="Collection / table name in the vector target "
+             "(default: second_brain)",
     )
     from .embedder import DEFAULT_EMBED_MODEL
     parser.add_argument(
@@ -91,7 +90,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--no-qdrant", action="store_true",
-        help="Headless mode: skip the Qdrant vector stage (vault notes only)",
+        help="Headless mode: skip the vector stage (same as --target obsidian)",
     )
     parser.add_argument(
         "--lightrag", action="store_true",
@@ -148,11 +147,12 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def run_dry_run(qdrant_host: str, qdrant_port: int) -> int:
+def run_dry_run(qdrant_host: str, qdrant_port: int | None) -> int:
     """Probe the environment and print a readiness report."""
     from .env_probe import PROBED_MODULES, probe_environment
 
-    env = probe_environment(qdrant_host=qdrant_host, qdrant_port=qdrant_port)
+    env = probe_environment(qdrant_host=qdrant_host,
+                            qdrant_port=qdrant_port or 6333)
 
     def _module_line(name: str) -> str:
         tag = "OK" if env.modules.get(name) else "MISSING"
@@ -180,21 +180,28 @@ def run_dry_run(qdrant_host: str, qdrant_port: int) -> int:
     print(_service_line("Ollama", env.ollama_up,
                         _ollama_detail(), env.ollama_error))
     print()
-    if env.qdrant_ready:
-        print("READY: vault + Qdrant stages available.")
+    from .vector_stores import TARGETS
+    ready = [key for key in TARGETS if env.vector_ready(key)]
+    print("Vector targets ready: " + (", ".join(ready) or "none"))
+    if not env.vault_ready:
+        print("Notes stage NOT available: python-slugify missing "
+              "(pip install '.[ingest]').")
+    elif ready:
+        print("READY: notes + vector stages available.")
     else:
-        print("PARTIAL: vault stage available; install '.[ingest]' extras and/or")
-        print("start Qdrant (docker run -p 6333:6333 qdrant/qdrant) for vectors.")
+        print("PARTIAL: notes stage available; install a target's extra "
+              "(see pyproject.toml) or start its service for vectors.")
     return 0
 
 
 def run_headless(args: argparse.Namespace) -> int:
     """Drive the core pipeline without Qt — the GUI's worker logic,
     reduced to sequential prints."""
+    from .layout import expand_path
     from .pipeline_core import headless_ingest
 
-    input_dir = Path(args.ingest).expanduser()
-    vault_dir = Path(args.vault).expanduser() if args.vault else None
+    input_dir = expand_path(args.ingest)
+    vault_dir = expand_path(args.vault) if args.vault else None
 
     if not input_dir.is_dir():
         print(f"Error: input directory '{input_dir}' does not exist.", file=sys.stderr)
@@ -204,6 +211,13 @@ def run_headless(args: argparse.Namespace) -> int:
         return 1
     if not vault_dir.is_dir():
         print(f"Error: vault directory '{vault_dir}' does not exist.", file=sys.stderr)
+        return 1
+    use_vector = args.target != "obsidian" and not args.no_qdrant
+    if not any((not args.no_vault, use_vector, args.lightrag, args.minio,
+                args.archive)):
+        print("Error: nothing to do — every stage is off "
+              "(--no-vault with --target obsidian or --no-qdrant).",
+              file=sys.stderr)
         return 1
 
     try:
@@ -218,14 +232,14 @@ def run_headless(args: argparse.Namespace) -> int:
             chunk_size=args.chunk_size,
             overlap=args.overlap,
             use_vault=not args.no_vault,
-            use_qdrant=(args.target != "obsidian") and not args.no_qdrant,
+            use_qdrant=use_vector,
             use_lightrag=args.lightrag,
             use_minio=args.minio,
             graph_engine=args.graph_engine,
             notes_dir=args.notes_dir,
             skip_unchanged=args.skip_unchanged,
             use_fs_archive=args.archive,
-            archive_dir=Path(args.archive_dir).expanduser()
+            archive_dir=expand_path(args.archive_dir)
             if args.archive_dir else None,
             max_mb=args.max_mb,
             ollama_llm=args.ollama_llm,
@@ -245,7 +259,8 @@ def run_ask(args: argparse.Namespace) -> int:
     try:
         answer = ask(args.ask, target=args.target, collection=args.collection,
                      llm_model=args.ollama_llm,
-                     log=lambda msg: print(f"> {msg}"))
+                     log=lambda msg: print(f"> {msg}"),
+                     embed_model=args.embed_model)
     except Exception as e:  # noqa: BLE001 — surface every failure readably
         print(f"ASK ERROR: {e}", file=sys.stderr)
         return 1
@@ -285,9 +300,9 @@ def main(argv: list[str] | None = None) -> int:
         print(
             f"GUI unavailable: {e}\n"
             f"Run the console with its environment:\n"
-            f"  thicket   (~/.local/bin command)\n"
-            f"  /mnt/AI/runtime/thicket-venv/bin/python thicket.py\n"
-            f"Or bootstrap it: scripts/bootstrap_sources.sh",
+            f"  thicket   (launcher written by scripts/bootstrap_sources.sh)\n"
+            f"  $THICKET_AI_ROOT/runtime/thicket-venv/bin/python thicket.py\n"
+            f"Or install PySide6: pip install PySide6",
             file=sys.stderr,
         )
         return 1

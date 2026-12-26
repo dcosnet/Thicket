@@ -54,6 +54,14 @@ def _words(text: str) -> int:
     return len(text.split())
 
 
+def _closes(line: str, marker: str) -> bool:
+    """CommonMark closing fence: the opening character, at least as
+    many of them, and nothing else on the line but whitespace."""
+    stripped = line.strip()
+    return (len(stripped) >= len(marker)
+            and stripped == marker[0] * len(stripped))
+
+
 class ContextualChunker:
     """Splits markdown-ish text into header-aware, code-preserving
     contextual chunks."""
@@ -74,7 +82,7 @@ class ContextualChunker:
             if fence:
                 marker, lang = fence.group(1), fence.group(2)
                 j = i + 1
-                while j < len(lines) and not lines[j].startswith(marker[:3]):
+                while j < len(lines) and not _closes(lines[j], marker):
                     j += 1
                 yield ("code", "\n".join(lines[i + 1:j]), lang or None)
                 i = j + 1
@@ -172,13 +180,16 @@ class ContextualChunker:
         lines = body.split("\n")
         windows: list[list[str]] = []
         current: list[str] = []
+        fresh = 0                   # lines added since the last window
         for line in lines:
             current.append(line)
+            fresh += 1
             if _words("\n".join(current)) >= self.chunk_size:
                 windows.append(current)
                 # Two tail lines carry into the next window as overlap.
                 current = current[-2:]
-        if current and (not windows or current != windows[-1]):
+                fresh = 0
+        if fresh:                   # a tail of only overlap lines is dropped
             windows.append(current)
         return [self._code_chunk(title, header, "\n".join(w), lang)
                 for w in windows]

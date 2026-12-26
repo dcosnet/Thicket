@@ -4,7 +4,9 @@
   * ``PipelineWorker``   — wraps IngestPipeline, forwarding progress as
                            Qt signals (same signal contract as
                            OpenTranscode's EncoderWorker).
-  * ``SearchWorker``     — embeds a query and searches Qdrant off-thread.
+  * ``SearchWorker``     — embeds a query and searches the selected
+                           vector target off-thread.
+  * ``AskWorker``        — natural-language SQL over a SQL corpus.
 """
 
 from __future__ import annotations
@@ -53,9 +55,11 @@ class PipelineWorker(QThread):
     progress_msg = Signal(str, int, int)
     finished_queue = Signal(int, int)
 
-    def __init__(self, config: IngestConfig, parent=None):
+    def __init__(self, config: IngestConfig, files: list[Path] | None = None,
+                 parent=None):
         super().__init__(parent)
         self.config = config
+        self._files = files          # None = scan the input directory
         self._pipeline: IngestPipeline | None = None
 
     def stop(self) -> None:
@@ -72,7 +76,7 @@ class PipelineWorker(QThread):
         )
         self._pipeline = IngestPipeline(self.config, callbacks)
         try:
-            ok, fail = self._pipeline.run()
+            ok, fail = self._pipeline.run(self._files)
         except Exception as e:  # noqa: BLE001 — fatal pipeline errors
             self.log_msg.emit(f"FATAL: pipeline aborted — {e}")
             ok, fail = 0, 0
@@ -87,7 +91,7 @@ class SearchWorker(QThread):
     search_done = Signal(int)  # number of hits returned
 
     def __init__(self, query: str, vault_dir: Path, target: str,
-                 host: str = "localhost", port: int = 6333,
+                 host: str = "localhost", port: int | None = None,
                  collection: str = "second_brain",
                  embed_model: str = DEFAULT_EMBED_MODEL, top_k: int = 5,
                  parent=None):
@@ -161,8 +165,10 @@ class AskWorker(QThread):
     ask_done = Signal(bool)  # success
 
     def __init__(self, question: str, target: str, collection: str,
-                 llm_model: str, parent=None):
+                 llm_model: str, embed_model: str = DEFAULT_EMBED_MODEL,
+                 parent=None):
         super().__init__(parent)
+        self._embed_model = embed_model
         self._question = question
         self._target = target
         self._collection = collection
@@ -174,7 +180,7 @@ class AskWorker(QThread):
         try:
             answer = ask(self._question, target=self._target,
                          collection=self._collection, llm_model=self._llm_model,
-                         log=self.log_msg.emit)
+                         log=self.log_msg.emit, embed_model=self._embed_model)
         except Exception as e:  # noqa: BLE001 — report, never crash the UI
             self.log_msg.emit(f"ASK ERROR: {e}")
             self.ask_done.emit(False)

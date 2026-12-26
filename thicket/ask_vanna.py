@@ -3,7 +3,11 @@
 Vanna 2.0 (vanna-ai/vanna, agent-based rewrite) drives an Ollama LLM
 with a RunSqlTool pointed at the same Postgres/MariaDB servers Thicket
 ingests into. The question is prefixed with the corpus DDL so the
-model writes correct SQL; only SELECT-style reads are requested.
+model writes correct SQL. Every statement the model produces passes
+``read_only_reason`` before it reaches the database: one statement,
+starting with SELECT / WITH / SHOW / EXPLAIN / DESCRIBE, with no
+data-changing keyword anywhere. A database user with read-only grants
+is still the stronger boundary; the guard keeps a default setup safe.
 
 Connections follow the same Unix conventions as the vector stores:
 PGHOST/PGPORT/PGUSER/PGPASSWORD/PGDATABASE (or PGDSN) for pgvector,
@@ -14,8 +18,11 @@ from __future__ import annotations
 
 import asyncio
 import os
+import re
 import tempfile
 from collections.abc import Callable
+
+from .embedder import DEFAULT_EMBED_MODEL, model_dim
 
 # Targets whose corpus lives in a SQL database Vanna can query.
 SQL_TARGETS = ("pgvector", "mariadb")
@@ -49,27 +56,63 @@ def _mariadb_params() -> dict:
 
 _RUNNER_PARAMS = {"pgvector": _pg_params, "mariadb": _mariadb_params}
 
+# Statements the model may run, by first keyword.
+_READ_STARTS = frozenset({"SELECT", "WITH", "SHOW", "EXPLAIN", "DESCRIBE", "DESC"})
+# Words that change data or files wherever they appear (a WITH clause
+# can wrap an INSERT in Postgres; SELECT ... INTO writes in MariaDB).
+_WRITE_WORDS = frozenset({
+    "INSERT", "UPDATE", "DELETE", "MERGE", "UPSERT", "DROP", "ALTER",
+    "CREATE", "TRUNCATE", "GRANT", "REVOKE", "COPY", "CALL", "INTO",
+    "OUTFILE", "DUMPFILE", "LOCK", "HANDLER", "RENAME",
+})
+_SQL_NOISE = re.compile(
+    r"'(?:[^']|'')*'"          # string literals
+    r'|"(?:[^"]|"")*"'         # quoted identifiers
+    r"|`[^`]*`"                # MariaDB identifiers
+    r"|--[^\n]*|#[^\n]*"       # line comments
+    r"|/\*.*?\*/", re.S)       # block comments
 
-def target_ddl(target: str, collection: str = "second_brain") -> str:
+
+def read_only_reason(sql: str) -> str | None:
+    """Why *sql* is refused, or None when it is a single read."""
+    code = _SQL_NOISE.sub(" ", sql).strip().rstrip(";").strip()
+    if not code:
+        return "empty statement"
+    if ";" in code:
+        return "more than one statement"
+    words = re.findall(r"[A-Za-z_]+", code)
+    first = words[0].upper() if words else ""
+    if first not in _READ_STARTS:
+        return f"'{first or code[:20]}' is not a read statement"
+    written = sorted({w.upper() for w in words} & _WRITE_WORDS)
+    if written:
+        return f"contains {', '.join(written)}"
+    return None
+
+
+def target_ddl(target: str, collection: str = "second_brain",
+               dim: int | None = None) -> str:
     """Corpus DDL + column documentation for the question context —
-    the exact shape Thicket's ensure_collection creates."""
+    the shape Thicket's ensure_collection creates, at the embedding
+    model's dimension."""
+    dim = dim or model_dim(DEFAULT_EMBED_MODEL)
+    fields = ("document_title, obsidian_path, section_header, content, "
+              "chunk_index, chunk_kind, lang, source_path, doc_key")
     match target:
         case "pgvector":
             return (
                 f'CREATE TABLE "{collection}" ('
                 "id TEXT PRIMARY KEY, doc_key TEXT NOT NULL, "
-                "embedding vector(384), payload JSONB);"
-                "\n-- payload fields: document_title text, obsidian_path text,"
-                " section_header text, content text, chunk_index int, doc_key text"
+                f"embedding vector({dim}), payload JSONB);"
+                f"\n-- payload fields: {fields}"
             )
         case "mariadb":
             table = "".join(c if c.isalnum() or c == "_" else "_" for c in collection)
             return (
                 f"CREATE TABLE `{table}` ("
                 "id VARCHAR(36) PRIMARY KEY, doc_key VARCHAR(64) NOT NULL, "
-                "embedding VECTOR(384) NOT NULL, payload JSON);"
-                "\n-- payload fields: document_title, obsidian_path,"
-                " section_header, content, chunk_index, doc_key"
+                f"embedding VECTOR({dim}) NOT NULL, payload JSON);"
+                f"\n-- payload fields: {fields}"
             )
     raise AskUnavailable(
         f"target '{target}' has no SQL corpus — ask works with: "
@@ -95,7 +138,8 @@ class VannaAsker:
     """One question at a time against the corpus database."""
 
     def __init__(self, target: str, collection: str, llm_model: str,
-                 log: Callable[[str], None] = lambda _msg: None):
+                 log: Callable[[str], None] = lambda _msg: None,
+                 embed_model: str = DEFAULT_EMBED_MODEL):
         self._target = target
         if target not in SQL_TARGETS:
             raise AskUnavailable(
@@ -106,6 +150,7 @@ class VannaAsker:
             from vanna import Agent, AgentConfig
             from vanna.core.registry import ToolRegistry
             from vanna.core.user import RequestContext, User, UserResolver
+            from vanna.capabilities.sql_runner.base import SqlRunner
             from vanna.integrations.ollama import OllamaLlmService
             from vanna.tools import RunSqlTool
         except ImportError as e:
@@ -155,8 +200,21 @@ class VannaAsker:
             def delete_text_memory(self, context, memory_id):
                 return False
 
+        class _ReadOnlyRunner(SqlRunner):
+            """Passes single read statements to the real runner; anything
+            else is refused (vanna reports the error back to the model)."""
+
+            def __init__(self, inner):
+                self._inner = inner
+
+            async def run_sql(self, args, context):
+                reason = read_only_reason(args.sql)
+                if reason is not None:
+                    raise PermissionError(f"refused, read-only corpus: {reason}")
+                return await self._inner.run_sql(args, context)
+
         runner_cls = self._runner_cls(target)
-        runner = runner_cls(**_RUNNER_PARAMS[target]())
+        runner = _ReadOnlyRunner(runner_cls(**_RUNNER_PARAMS[target]()))
 
         # Scope the tool's result-CSV scratch to a temp dir — without
         # this, every ask litters a hash-named folder in the cwd.
@@ -187,7 +245,7 @@ class VannaAsker:
             user_resolver=resolver,
             agent_memory=_StatelessMemory(),
         )
-        self._ddl = target_ddl(target, collection)
+        self._ddl = target_ddl(target, collection, model_dim(embed_model))
 
     @staticmethod
     def _runner_cls(target: str):
@@ -228,6 +286,8 @@ class VannaAsker:
 
 
 def ask(question: str, target: str, collection: str = "second_brain",
-        llm_model: str = "llama3", log: Callable[[str], None] = lambda _msg: None) -> str:
+        llm_model: str = "llama3", log: Callable[[str], None] = lambda _msg: None,
+        embed_model: str = DEFAULT_EMBED_MODEL) -> str:
     """Convenience one-shot entry for CLI and workers."""
-    return VannaAsker(target, collection, llm_model, log).ask(question)
+    return VannaAsker(target, collection, llm_model, log,
+                      embed_model=embed_model).ask(question)

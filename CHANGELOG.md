@@ -1,5 +1,63 @@
 # Changelog
 
+## 1.9.0 — every control does what it says
+
+### Fixed
+- Console: graph engine, MinIO archive, Archive sources (bz2), Skip
+  unchanged, MAX MB, NOTES DIR and FILTER were never passed to the
+  ingest — the run used the defaults. All of them reach the pipeline
+  now, and the worker processes exactly the files the queue shows.
+- Skip unchanged + archive: the manifest hashed the source after the
+  archive stage had moved it, so every archived file ended ERROR. The
+  hash is taken before the stages; the manifest is read once per run
+  and written atomically.
+- Vault notes: sources were told apart by file name only, so
+  same-named files in different folders (README.md, __init__.py)
+  overwrote one note. `source_file` records the path inside IN; notes
+  written by earlier versions are reclaimed by top-level sources.
+- Chunker: a code fence closed at any line starting with three
+  backticks, so a ```` fence holding ``` (or a nested ```python line)
+  split early. Closing follows CommonMark (same character, at least as
+  long, nothing else on the line). Code files are wrapped in a fence
+  longer than any backtick run inside them.
+- Oversized code blocks gained a last window holding only the two
+  overlap lines already indexed.
+- LightRAG engine had no finalize(): every LightRAG batch logged
+  "ERROR finalizing graph". Graphify re-staged an unchanged document
+  as a second file on every run.
+- The vector store was never closed after a run, so an embedded
+  Milvus Lite database stayed locked for the following search.
+- Weaviate got Qdrant's port 6333 from the CLI unless --port was
+  given; each service target now has its own default port.
+- Install hints named extras that do not exist (thicket[chromadb],
+  thicket[pymilvus], thicket[psycopg], ...).
+- Graph readiness in the console checked LightRAG even with Graphify
+  selected. ASK's schema prompt said vector(384) whatever the model.
+- --no-vault with --target obsidian ran a queue that did nothing; it
+  is now refused with a message.
+
+### Security
+- ASK refuses everything but a single read statement (SELECT / WITH /
+  SHOW / EXPLAIN / DESCRIBE, no data-changing keyword) before vanna's
+  runner reaches the database. Before, "read-only" was only a request
+  in the prompt.
+- DuckDB no longer runs INSTALL vss (a runtime download of a binary
+  extension); vss is loaded only when already installed.
+- DuckDB / sqlite-vec collection names are quoted identifiers.
+
+### Changed
+- The probe and dry-run honour OLLAMA_HOST, like the graph and ask
+  clients. Dry-run lists every ready vector target.
+- bootstrap_sources.sh checks for git, gcc, make and python3 and stops
+  with the missing list instead of running `sudo pacman`; its rm calls
+  are guarded.
+- Queue table shows each file's path inside IN and sizes under 1 KiB
+  in bytes; MINIO and ARCHIVE stages have colors.
+- scripts/smoke_gui.py runs a real notes-only ingest through the
+  window (it injected made-up rows before); the screenshot path is an
+  argument.
+- Links point to https://github.com/dcosnet/Thicket.
+
 ## 1.8.1 — production gate
 
 - Live functionality matrix (`scripts/func_test.py`): every destination,

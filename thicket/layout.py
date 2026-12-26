@@ -1,6 +1,6 @@
 """AI workstation layout awareness.
 
-/mnt/AI is the canonical AI filesystem: a deliberate taxonomy where
+/mnt/AI is the AI workstation's filesystem: a deliberate taxonomy where
 corpus/cold is the incoming raw pile, corpus/hot is the active brain
 ("indexed in Vector DBs and used by agents" — Thicket's vault concept:
 notes + .thicket/ vector data + graphs in one portable tree), and
@@ -24,8 +24,8 @@ from pathlib import Path
 # Root override for tests / alternative hosts.
 AI_ROOT = Path(os.environ.get("THICKET_AI_ROOT", "/mnt/AI"))
 
-# Canonical subtrees Thicket cares about. The corpus trio carries the
-# ingest flow; the rest are reported for context.
+# The subtrees Thicket uses: the corpus trio carries the ingest flow;
+# the rest are reported for context.
 @dataclass(frozen=True, slots=True)
 class LayoutProfile:
     """Resolved view of the AI filesystem — only what exists."""

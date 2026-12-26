@@ -4,9 +4,9 @@
 (vault note -> vector index -> knowledge graph). It is UI-agnostic:
 progress flows out through ``PipelineCallbacks`` (plain callables),
 which the QThread worker wires to Qt signals and the headless CLI
-wires to prints. Heavy objects (embedding model, Qdrant client,
-LightRAG) are constructed once inside ``run()`` — always on the
-caller's thread, never the UI thread.
+wires to prints. Heavy objects (embedding model, vector store client,
+graph engine) are constructed once inside ``run()`` — always on the
+caller's thread, never the UI thread — and released when it ends.
 
 Design invariants:
 
@@ -20,7 +20,7 @@ Design invariants:
     either fully processed or not started.
 
 Stage status vocabulary (the UI color-codes on these exact strings):
-QUEUED, EXTRACT, VAULT, INDEX, GRAPH, DONE, SKIP, ERROR.
+QUEUED, EXTRACT, MINIO, VAULT, INDEX, GRAPH, ARCHIVE, DONE, SKIP, ERROR.
 """
 
 from __future__ import annotations
@@ -29,7 +29,6 @@ import bz2
 import hashlib
 import json
 import shutil
-import sys
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -67,16 +66,17 @@ def _bz2_compress(source: Path, level: int = 9) -> Path:
 class IngestConfig:
     input_dir: Path
     vault_dir: Path
+    # Service address for service-backed targets; port None = the
+    # target's own default (qdrant 6333, weaviate 8080).
     qdrant_host: str = "localhost"
-    qdrant_port: int = 6333
+    qdrant_port: int | None = None
+    # TARGET picks where the corpus lands: a vector store key from the
+    # registry, or "obsidian" for notes only.
     target: str = "qdrant"
     collection: str = "second_brain"
     embed_model: str = DEFAULT_EMBED_MODEL
     chunk_size: int = 400
     overlap: int = 50
-    # Destination model: TARGET picks where the corpus lands — a
-    # vector store key from the registry, or "obsidian" for notes-only.
-    target: str = "qdrant"       # kept in sync with qdrant_host below
     use_vault: bool = True
     use_qdrant: bool = True
     use_lightrag: bool = False
@@ -87,6 +87,8 @@ class IngestConfig:
     notes_dir: str = VAULT_OUTPUT_DIRNAME
     skip_unchanged: bool = False
     max_mb: int = 0              # 0 = no size guard
+    ollama_llm: str = "llama3"
+    ollama_embed: str = "nomic-embed-text"
 
     def __post_init__(self) -> None:
         """Resolve ~ and $VAR in every user-supplied path — the GUI,
@@ -95,8 +97,11 @@ class IngestConfig:
         self.vault_dir = expand_path(self.vault_dir)
         if self.archive_dir is not None:
             self.archive_dir = expand_path(self.archive_dir)
-    ollama_llm: str = "llama3"
-    ollama_embed: str = "nomic-embed-text"
+
+    def has_work(self) -> bool:
+        """True when at least one stage is enabled."""
+        return any((self.use_vault, self.use_qdrant, self.use_lightrag,
+                    self.use_minio, self.use_fs_archive))
 
 
 @dataclass(slots=True)
@@ -120,6 +125,7 @@ class IngestPipeline:
         self._manifest_path = config.vault_dir / ".thicket" / "manifest.json"
         self.cb = callbacks
         self._stop = False
+        self._manifest: dict | None = None
         self._engine: EmbeddingEngine | None = None
         self._store = None
         self._writer: ObsidianVaultWriter | None = None
@@ -145,19 +151,30 @@ class IngestPipeline:
     # ── change manifest (powers skip-unchanged) ──
 
     def _read_manifest(self) -> dict:
-        try:
-            return json.loads(self._manifest_path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            return {}
+        """The manifest, read once per run and cached."""
+        if self._manifest is None:
+            try:
+                loaded = json.loads(self._manifest_path.read_text(encoding="utf-8"))
+                self._manifest = loaded if isinstance(loaded, dict) else {}
+            except (OSError, ValueError):
+                self._manifest = {}
+        return self._manifest
 
-    def _write_manifest(self, manifest: dict) -> None:
+    def _record_manifest(self, key: str, digest: str) -> None:
+        """Record one finished file and write the manifest atomically
+        (a crash mid-write never leaves a truncated manifest)."""
+        manifest = self._read_manifest()
+        manifest[key] = digest
         self._manifest_path.parent.mkdir(parents=True, exist_ok=True)
-        self._manifest_path.write_text(
-            json.dumps(manifest, indent=1), encoding="utf-8")
+        tmp = self._manifest_path.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(manifest, indent=1), encoding="utf-8")
+        tmp.replace(self._manifest_path)
 
     @staticmethod
     def _file_digest(path: Path) -> str:
-        return hashlib.md5(path.read_bytes()).hexdigest()
+        """Content hash for change detection, streamed in 1 MiB blocks."""
+        with path.open("rb") as fh:
+            return hashlib.file_digest(fh, "md5").hexdigest()
 
     # ── lazy stage construction (runs on the worker thread) ──
 
@@ -215,8 +232,8 @@ class IngestPipeline:
     def _get_graph(self):
         if self._graph is None:
             self.cb.log(
-                f"Initializing LightRAG graph at "
-                f"'{self.config.vault_dir / '.lightrag'}' "
+                f"Initializing {self.config.graph_engine} graph under "
+                f"'{self.config.vault_dir}' "
                 f"(LLM: {self.config.ollama_llm}, embed: {self.config.ollama_embed})..."
             )
             self._graph = create_graph(
@@ -261,7 +278,8 @@ class IngestPipeline:
     def _stage_vault(self, filepath: Path, title: str, content: str,
                      ctx: dict) -> str:
         note = self._get_writer().write(
-            title, content, filepath, source_uri=ctx.get("source_uri"))
+            title, content, filepath, source_uri=ctx.get("source_uri"),
+            source_rel=self._source_rel(filepath))
         ctx["rel_path"] = str(note.relative_to(self.config.vault_dir))
         self.cb.log(f"  └─ Vault note written: [[{note.stem}]]")
         return f"note: {note.name}"
@@ -270,8 +288,7 @@ class IngestPipeline:
                      ctx: dict) -> str:
         rel_path = ctx.get("rel_path") or self._projected_rel_path(title)
         chunks = self._chunker.chunk(
-            title, content,
-            source_path=str(filepath.relative_to(self.config.input_dir)))
+            title, content, source_path=self._source_rel(filepath))
         count = self._get_store().replace_document(title, rel_path, chunks)
         self.cb.log(
             f"  └─ Vector store: indexed {count} chunk(s) into "
@@ -282,11 +299,19 @@ class IngestPipeline:
     def _stage_graph(self, filepath: Path, title: str, content: str,
                      ctx: dict) -> str:
         self._get_graph().ingest_document(title, content)
-        self.cb.log("  └─ LightRAG graph updated.")
+        self.cb.log(f"  └─ {self.config.graph_engine} graph updated.")
         return "graph updated"
 
+    def _source_rel(self, filepath: Path) -> str:
+        """Path of *filepath* inside the input tree (the file name when
+        it lies outside it) — identifies a source across subfolders."""
+        try:
+            return filepath.relative_to(self.config.input_dir).as_posix()
+        except ValueError:
+            return filepath.name
+
     def _projected_rel_path(self, title: str) -> str:
-        """Canonical note path for the vector payload when the vault
+        """Note path for the vector payload when the vault
         stage is disabled — identical location to the writer's plain
         slug (collision suffixes only exist once notes are written)."""
         from slugify import slugify
@@ -304,14 +329,29 @@ class IngestPipeline:
         for f in files:
             self.cb.file_status(str(f), "QUEUED")
 
-        outcomes = [self._process_one(f) for f in self._itinerary(files)]
+        try:
+            outcomes = [self._process_one(f) for f in self._itinerary(files)]
+            if self._graph is not None:
+                try:
+                    self._graph.finalize()  # batch engines build once here
+                except Exception as e:  # noqa: BLE001 — report, keep counts
+                    self.cb.log(f"  └─ ERROR finalizing graph: {e}")
+        finally:
+            self.close()
         ok = sum(outcomes)
-        if self._graph is not None:
-            try:
-                self._graph.finalize()  # batch engines build once here
-            except Exception as e:  # noqa: BLE001 — report, keep counts
-                self.cb.log(f"  └─ ERROR finalizing graph: {e}")
         return ok, len(outcomes) - ok
+
+    def close(self) -> None:
+        """Release the vector store (embedded databases hold file locks
+        while open, so a following search could not open them)."""
+        if self._store is not None:
+            closer = getattr(self._store, "close", None)
+            if closer is not None:
+                try:
+                    closer()
+                except Exception as e:  # noqa: BLE001 — closing is best effort
+                    self.cb.log(f"  └─ closing the vector store failed: {e}")
+            self._store = None
 
     def _itinerary(self, files: list[Path]):
         """Yield files in order, honouring the stop flag between files
@@ -327,7 +367,10 @@ class IngestPipeline:
     def _process_one(self, filepath: Path) -> bool:
         """One document through the gates + extract + the stage table."""
         try:
-            skip_reason = self._gate(filepath)
+            # Hash before the stages: the archive stage moves the source.
+            digest = (self._file_digest(filepath)
+                      if self.config.skip_unchanged else None)
+            skip_reason = self._gate(filepath, digest)
             if skip_reason is not None:
                 self.cb.file_status(str(filepath), "SKIP")
                 self.cb.file_detail(str(filepath), skip_reason)
@@ -351,33 +394,28 @@ class IngestPipeline:
                 self.cb.file_status(str(filepath), status)
                 self.cb.file_detail(str(filepath), runner(filepath, title, content, ctx))
 
+            if digest is not None:
+                self._record_manifest(str(filepath), digest)
             self.cb.file_status(str(filepath), "DONE")
-            if self.config.skip_unchanged:
-                manifest = self._read_manifest()
-                manifest[str(filepath)] = self._file_digest(filepath)
-                self._write_manifest(manifest)
             return True
 
         except Exception as e:  # noqa: BLE001 — per-file isolation is the contract
             self._fail(filepath, e)
             return False
 
-    def _gate(self, filepath: Path) -> str | None:
+    def _gate(self, filepath: Path, digest: str | None) -> str | None:
         """Pre-extraction gates: oversized files and unchanged re-runs.
         Returns the skip reason, or None to proceed."""
         if self.config.max_mb:
             size_mb = filepath.stat().st_size / 1_048_576
             if size_mb > self.config.max_mb:
                 return f"{size_mb:.1f} MB exceeds {self.config.max_mb} MB limit"
-        if self.config.skip_unchanged:
-            manifest = self._read_manifest()
-            if manifest.get(str(filepath)) == self._file_digest(filepath):
-                return "unchanged since last ingest"
+        if digest is not None and self._read_manifest().get(str(filepath)) == digest:
+            return "unchanged since last ingest"
         return None
 
     def _fail(self, filepath: Path, error: Exception) -> None:
         msg = f"  └─ ERROR processing {filepath.name}: {error}"
-        print(msg, file=sys.stderr)
         self.cb.log(msg)
         self.cb.file_status(str(filepath), "ERROR")
         self.cb.file_detail(str(filepath), str(error)[:120])
@@ -388,7 +426,7 @@ class IngestPipeline:
 # ──────────────────────────────────────────────────────────────────
 
 def headless_ingest(input_dir: Path, vault_dir: Path,
-                    qdrant_host: str = "localhost", qdrant_port: int = 6333,
+                    qdrant_host: str = "localhost", qdrant_port: int | None = None,
                     target: str = "qdrant", collection: str = "second_brain",
                     embed_model: str = DEFAULT_EMBED_MODEL,
                     chunk_size: int = 400, overlap: int = 50,
@@ -400,7 +438,8 @@ def headless_ingest(input_dir: Path, vault_dir: Path,
                     use_fs_archive: bool = False,
                     archive_dir: Path | None = None, max_mb: int = 0,
                     ollama_llm: str = "llama3",
-                    ollama_embed: str = "nomic-embed-text") -> tuple[int, int]:
+                    ollama_embed: str = "nomic-embed-text",
+                    files: list[Path] | None = None) -> tuple[int, int]:
     """CLI batch ingest — the same core path the GUI worker drives."""
     config = IngestConfig(
         input_dir=input_dir, vault_dir=vault_dir,
@@ -422,7 +461,7 @@ def headless_ingest(input_dir: Path, vault_dir: Path,
     )
     pipeline = IngestPipeline(config, callbacks)
     try:
-        return pipeline.run()
+        return pipeline.run(files)
     except KeyboardInterrupt:
         # POSIX: exit code 130 = 128 + SIGINT; report what completed.
         print("\nInterrupted — counts reflect files finished before SIGINT.")

@@ -13,10 +13,10 @@ through the standing library.)
 ## 1. Install
 
 ```bash
-git clone http://git.dcos.net/dcosnet/Thicket.git   # or your local copy
+git clone https://github.com/dcosnet/Thicket.git
 cd Thicket
-# venv lives in the AI tree: /mnt/AI/runtime/thicket-venv
-true  # (scripts/bootstrap_sources.sh creates it)
+# one venv, in the AI tree (scripts/bootstrap_sources.sh creates it too)
+python3 -m venv /mnt/AI/runtime/thicket-venv
 /mnt/AI/runtime/thicket-venv/bin/pip install -e ".[ingest]"    # parsers + FastEmbed + Qdrant client
 /mnt/AI/runtime/thicket-venv/bin/pip install -e ".[graph]"     # optional: LightRAG stage
 ```
@@ -47,7 +47,9 @@ under `<vault>/.thicket/`, zero services):
 /mnt/AI/runtime/thicket-venv/bin/python thicket.py --ingest ~/Books --vault ~/Vault --target chroma
 ```
 
-Only the default `qdrant` target needs a service:
+Four targets need a running server: `qdrant` (the default, port 6333),
+`weaviate` (8080 + gRPC 50051), `pgvector` (Postgres, `PG*` env) and
+`mariadb` (`MARIADB_*` env). For Qdrant:
 
 ```bash
 # Qdrant (service-backed target)
@@ -67,8 +69,9 @@ ollama pull nomic-embed-text
 /mnt/AI/runtime/thicket-venv/bin/python thicket.py --dry-run
 ```
 
-You want `READY: vault + Qdrant stages available.` — every MISSING
-module or DOWN service is listed with the exact fix.
+You want `READY: notes + vector stages available.` and your target in
+the `Vector targets ready:` line — every MISSING module or DOWN service
+is listed.
 
 ## 4. First ingest
 
@@ -130,7 +133,7 @@ Notes gain a `source_uri: s3://bucket/key` frontmatter line.
 From the GUI retrieval strip, or headless:
 
 ```bash
-.venv/bin/python - <<'EOF'
+/mnt/AI/runtime/thicket-venv/bin/python - <<'EOF'
 from thicket.embedder import DEFAULT_EMBED_MODEL, EmbeddingEngine
 from thicket.vector_stores import create_store
 
@@ -167,7 +170,7 @@ podman volume rm thicket_qdrant                             # wipe vectors (note
 /mnt/AI/runtime/thicket-venv/bin/python thicket.py --ingest ... --target obsidian  # notes only
 /mnt/AI/runtime/thicket-venv/bin/python thicket.py --ingest ... --skip-unchanged   # cheap re-runs
 /mnt/AI/runtime/thicket-venv/bin/python thicket.py --ingest ... --archive          # bz2 the sources away
-.venv/bin/python scripts/func_test.py                       # full live matrix
+/mnt/AI/runtime/thicket-venv/bin/python scripts/func_test.py   # full live matrix
 ```
 
 ---

@@ -6,7 +6,9 @@ Invariants:
     like ``The "Real" Deal`` always produce valid YAML.
   * Re-ingesting a source refreshes its note in place.
   * A *different* source with the same title never clobbers an existing
-    note — it claims a deterministic hash-suffixed filename.
+    note — it claims a deterministic hash-suffixed filename. Sources are
+    told apart by their path inside the input tree (``source_file``), so
+    ``a/README.md`` and ``b/README.md`` get separate notes.
   * An empty slug (symbol-only titles) lands on ``untitled``.
 """
 
@@ -72,15 +74,19 @@ class ObsidianVaultWriter:
         self.output_dir.mkdir(parents=True, exist_ok=True)
 
     def write(self, title: str, content: str, source_path: Path,
-              source_uri: str | None = None) -> Path:
+              source_uri: str | None = None,
+              source_rel: str | None = None) -> Path:
         """Write (or refresh) the note for *source_path*. Returns the
         note path — which carries a hash suffix when a *different*
-        source already claimed the plain slug. *source_uri* records the
-        object-storage location when the archive stage ran first."""
+        source already claimed the plain slug. *source_rel* is the
+        source's path inside the input tree (default: its file name);
+        *source_uri* records the object-storage location when the
+        archive stage ran first."""
         from slugify import slugify  # lazy: only needed once ingesting
 
+        source_id = source_rel or source_path.name
         slug = slugify(title) or "untitled"
-        target_file = self._claim_filename(slug, source_path.name)
+        target_file = self._claim_filename(slug, source_id)
 
         archive_line = (
             f'source_uri: "{_yaml_escape(source_uri)}"\n'
@@ -89,7 +95,7 @@ class ObsidianVaultWriter:
         frontmatter = (
             "---\n"
             f'title: "{_yaml_escape(title)}"\n'
-            f'source_file: "{_yaml_escape(source_path.name)}"\n'
+            f'source_file: "{_yaml_escape(source_id)}"\n'
             f'{archive_line}'
             f'ingested_at: "{datetime.now().isoformat()}"\n'
             "tags:\n"
@@ -107,14 +113,19 @@ class ObsidianVaultWriter:
         target_file.write_text(frontmatter + header + content, encoding="utf-8")
         return target_file
 
-    def _claim_filename(self, slug: str, source_name: str) -> Path:
+    def _claim_filename(self, slug: str, source_id: str) -> Path:
         """Resolve the note path for a slug: same source reclaims its
         note; a different source gets a digest-suffixed sibling."""
         target = self.output_dir / f"{slug}.md"
-        if not target.exists():
+        if not target.exists() or self._owned_by(target, source_id):
             return target
-        existing_source = _read_frontmatter_source(target)
-        if existing_source == source_name or existing_source is None:
-            return target
-        digest = hashlib.md5(source_name.encode()).hexdigest()[:6]
+        digest = hashlib.md5(source_id.encode()).hexdigest()[:6]
         return self.output_dir / f"{slug}-{digest}.md"
+
+    @staticmethod
+    def _owned_by(note: Path, source_id: str) -> bool:
+        """True when *note* belongs to *source_id*. Notes without a
+        recorded source are reclaimed; notes that recorded only a file
+        name match a source of that name at the top of the input tree."""
+        existing = _read_frontmatter_source(note)
+        return existing is None or existing == source_id

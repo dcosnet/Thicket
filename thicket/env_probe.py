@@ -6,7 +6,9 @@ Checks (all cheap, all non-fatal):
     (importlib.util.find_spec — no heavy imports).
   * Qdrant service reachability (get_collections with a short timeout).
   * Ollama service reachability (GET /api/tags, also lists installed
-    models so the UI can pre-fill the model combo).
+    models so the UI can pre-fill the model combo). The address is
+    OLLAMA_HOST when set — the variable the graph and ask stages'
+    Ollama clients read — else localhost:11434.
 
 The GUI runs this in a background thread because the FastEmbed model
 check and service pings can take seconds on a cold start.
@@ -86,10 +88,15 @@ class EnvProbe:
             and self.qdrant_up
         )
 
-    @property
-    def graph_ready(self) -> bool:
-        """Graph stage: lightrag installed AND Ollama reachable."""
-        return self.modules.get("lightrag", False) and self.ollama_up
+    def graph_ready(self, engine: str = "lightrag") -> bool:
+        """Graph stage: the engine's package installed AND Ollama
+        reachable (both engines extract with a local Ollama model)."""
+        from .graph_store import GRAPH_ENGINES
+        spec = GRAPH_ENGINES.get(engine)
+        if spec is None:
+            return False
+        return all(self.modules.get(m, False) for m in spec["modules"]) \
+            and self.ollama_up
 
     # service key -> EnvProbe attribute carrying its liveness
     SERVICE_LIVENESS = {"qdrant": "qdrant_up", "postgres": "pg_up",
@@ -136,8 +143,21 @@ def _probe_qdrant(host: str, port: int, env: EnvProbe) -> None:
         env.qdrant_error = str(e).splitlines()[0][:100]
 
 
-def _probe_ollama(host: str, env: EnvProbe, port: int = 11434) -> None:
-    url = f"http://{host}:{port}/api/tags"
+def ollama_base_url(host: str | None = None) -> str:
+    """Base URL of the Ollama server: *host*, else OLLAMA_HOST, else
+    localhost — with the default port 11434 when none is given."""
+    raw = (host or os.environ.get("OLLAMA_HOST") or "localhost").strip()
+    if "://" not in raw:
+        raw = f"http://{raw}"
+    scheme, _, rest = raw.partition("://")
+    hostport = rest.split("/", 1)[0]
+    if ":" not in hostport.rsplit("]", 1)[-1]:
+        hostport = f"{hostport}:11434"
+    return f"{scheme}://{hostport}"
+
+
+def _probe_ollama(host: str | None, env: EnvProbe) -> None:
+    url = f"{ollama_base_url(host)}/api/tags"
     try:
         with urllib.request.urlopen(url, timeout=3) as resp:
             data = json.loads(resp.read().decode("utf-8", errors="ignore"))
@@ -153,8 +173,6 @@ def _probe_postgres(env: EnvProbe) -> None:
     """Env-driven like the MariaDB probe: PGHOST/PGPORT/PGUSER/
     PGPASSWORD/PGDATABASE (or PGDSN) — the same variables the
     pgvector target documents."""
-    import os
-
     try:
         import psycopg
     except ImportError:
@@ -179,8 +197,6 @@ def _probe_postgres(env: EnvProbe) -> None:
 
 def _probe_minio(env: EnvProbe) -> None:
     """Ping the S3-compatible health endpoint — no client library needed."""
-    import urllib.request
-
     endpoint = os.environ.get("MINIO_ENDPOINT", "localhost:9000")
     host = endpoint if endpoint.startswith("http") else f"http://{endpoint}"
     try:
@@ -192,8 +208,6 @@ def _probe_minio(env: EnvProbe) -> None:
 
 def _probe_weaviate(env: EnvProbe, ports: tuple[int, ...] = (8080,)) -> None:
     """Ping /v1/.well-known/ready over HTTP — no client library needed."""
-    import urllib.request
-
     for port in ports:
         url = f"http://localhost:{port}/v1/.well-known/ready"
         try:
@@ -212,8 +226,6 @@ def _probe_mariadb(env: EnvProbe) -> None:
     except ImportError:
         env.mariadb_error = "pymysql not installed"
         return
-    import os
-
     try:
         conn = pymysql.connect(
             host=os.environ.get("MARIADB_HOST", "127.0.0.1"),
@@ -233,7 +245,7 @@ def _probe_mariadb(env: EnvProbe) -> None:
 
 def probe_environment(qdrant_host: str = "localhost",
                       qdrant_port: int = 6333,
-                      ollama_host: str = "localhost") -> EnvProbe:
+                      ollama_host: str | None = None) -> EnvProbe:
     """Gather the full readiness report. Never raises."""
     env = EnvProbe(python_version=platform.python_version())
     env.modules = {name: _module_available(name) for name in PROBED_MODULES}

@@ -58,8 +58,9 @@ class LightRAGGraphStore:
 
     def __init__(self, working_dir: Path, llm_model: str = "llama3",
                  embed_model: str = "nomic-embed-text",
-                 ollama_host: str = "localhost",
                  log: Callable[[str], None] = lambda _msg: None):
+        # The Ollama address comes from OLLAMA_HOST, read by the
+        # lightrag bindings themselves.
         try:
             from lightrag import LightRAG
             from lightrag.utils import EmbeddingFunc
@@ -117,10 +118,21 @@ class LightRAGGraphStore:
 
         asyncio.run(_run())
 
+    def finalize(self) -> None:
+        """LightRAG merges each document as it is inserted; the batch
+        end has nothing left to build."""
+
 
 # ──────────────────────────────────────────────────────────────────
 #  Graphify engine
 # ──────────────────────────────────────────────────────────────────
+
+def _same_text(path: Path, text: str) -> bool:
+    try:
+        return path.read_text(encoding="utf-8") == text
+    except OSError:
+        return False
+
 
 class GraphifyGraphStore:
     """Graphify-Labs graphify: extracted documents are staged as
@@ -151,11 +163,14 @@ class GraphifyGraphStore:
         from slugify import slugify
 
         slug = slugify(title) or "untitled"
+        document = f"# {title}\n\n{text}"
         target = self.corpus_dir / f"{slug}.md"
-        digest = hashlib.md5(text.encode()).hexdigest()[:6]
-        if target.exists():  # same title, different content — sibling file
+        if target.exists() and not _same_text(target, document):
+            # Same title, different content: a content-addressed sibling
+            # (a re-run of the same document lands on the same file).
+            digest = hashlib.md5(text.encode()).hexdigest()[:6]
             target = self.corpus_dir / f"{slug}-{digest}.md"
-        target.write_text(f"# {title}\n\n{text}", encoding="utf-8")
+        target.write_text(document, encoding="utf-8")
         self._staged += 1
 
     def finalize(self) -> None:

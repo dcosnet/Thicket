@@ -49,7 +49,16 @@ def scan_files(
 
 
 def _title_from_stem(filepath: Path) -> str:
-    return filepath.stem.replace("-", " ").replace("_", " ").title()
+    title = filepath.stem.replace("-", " ").replace("_", " ").strip()
+    return title.title() if title else filepath.name
+
+
+def code_fence(body: str) -> str:
+    """A backtick fence longer than any backtick run inside *body*, so
+    a listing that itself contains ``` (Markdown in a docstring, a shell
+    heredoc) stays one block."""
+    longest = max((len(run) for run in re.findall(r"`+", body)), default=0)
+    return "`" * max(3, longest + 1)
 
 
 class DocumentExtractor:
@@ -77,7 +86,8 @@ class DocumentExtractor:
         document and the vault note renders it as a listing."""
         lang = CODE_LANGUAGES.get(filepath.suffix.lower(), "")
         body = filepath.read_text(encoding="utf-8", errors="ignore")
-        return _title_from_stem(filepath), f"```{lang}\n{body}\n```"
+        fence = code_fence(body)
+        return _title_from_stem(filepath), f"{fence}{lang}\n{body}\n{fence}"
 
     @staticmethod
     def extract_pdf(filepath: Path) -> tuple[str, str]:

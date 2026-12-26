@@ -6,9 +6,9 @@ log terminal, rotary knobs for the numeric controls, and a document
 queue table that color-codes per-file stage as the ingest proceeds.
 
 Wires together: extractors (per-file text extraction), vault writer
-(Obsidian notes), chunker + embedder + Qdrant store (vector index),
-the optional LightRAG graph stage, the background environment probe,
-and the retrieval strip.
+(Obsidian notes), chunker + embedder + the selected vector target,
+the optional graph, MinIO and bz2 archive stages, the background
+environment probe, and the retrieval / ask strip.
 
 Also exposes ``launch_gui()``, the QApplication entry point invoked
 by ``cli.main()`` and ``python -m thicket``.
@@ -30,7 +30,7 @@ from PySide6.QtWidgets import (
 from .embedder import EMBEDDING_MODELS
 from .env_probe import EnvProbe, PROBED_MODULES
 from .extractors import SUPPORTED_EXTENSIONS, scan_files
-from .layout import detect_layout, default_input, default_vault
+from .layout import default_input, default_vault, detect_layout, expand_path
 from .pipeline_core import IngestConfig
 from .pipeline_worker import PipelineWorker, ProbeWorker, SearchWorker
 from .ui_theme import MMD3_QSS
@@ -43,10 +43,21 @@ _STAGE_COLORS: dict[str, str] = {
     "VAULT":   "#50b0b0",
     "INDEX":   "#d4aa50",
     "GRAPH":   "#d4aa50",
+    "MINIO":   "#50b0b0",
+    "ARCHIVE": "#50b0b0",
     "DONE":    "#40d060",
     "SKIP":    "#666666",
     "ERROR":   "#e05050",
 }
+
+
+def _size_text(size: int) -> str:
+    """Queue SIZE column: bytes below 1 KiB, then K, then M."""
+    if size < 1024:
+        return f"{size}B"
+    if size < 1_048_576:
+        return f"{size / 1024:.0f}K"
+    return f"{size / 1_048_576:.1f}M"
 
 
 class ThicketWindow(QMainWindow):
@@ -449,7 +460,7 @@ class ThicketWindow(QMainWindow):
         self.btn_search.setObjectName("btnTeal")
         self.btn_search.setFixedHeight(28)
         self.btn_search.setToolTip(
-            "Embed the query locally and search the Qdrant collection.\n"
+            "Embed the query locally and search the TARGET's collection.\n"
             "Results appear in the log with score, document, and section."
         )
         self.btn_search.clicked.connect(self._search)
@@ -520,7 +531,7 @@ class ThicketWindow(QMainWindow):
         footer_lay.setSpacing(0)
 
         link_lbl = QLabel(
-            '<a href="http://git.dcos.net/dcosnet/Thicket" '
+            '<a href="https://github.com/dcosnet/Thicket" '
             'style="color: #888; text-decoration: none;">Visit Homepage</a>'
         )
         link_lbl.setTextInteractionFlags(Qt.TextInteractionFlag.TextBrowserInteraction)
@@ -531,7 +542,7 @@ class ThicketWindow(QMainWindow):
         footer_lay.addStretch()
 
         copy_lbl = QLabel(
-            'AGPL-3.0  |  Jeremy Anderson - <a href="http://dcos.net" '
+            'AGPL-3.0  |  Jeremy Anderson - <a href="https://dcos.net" '
             'style="color: #888; text-decoration: none;">dcos.net</a>  (c) 2026'
         )
         copy_lbl.setTextInteractionFlags(Qt.TextInteractionFlag.TextBrowserInteraction)
@@ -689,8 +700,8 @@ class ThicketWindow(QMainWindow):
             self._log(f"Qdrant: UP at {self.svc_host_edit.text()}:"
                       f"{self.svc_port_spin.value()} — collections: {colls}")
         else:
-            self._log(f"Qdrant: DOWN ({env.qdrant_error or 'no response'}). "
-                      f"Start it with: docker run -p 6333:6333 qdrant/qdrant")
+            self._log(f"Qdrant: DOWN ({env.qdrant_error or 'no response'}) — "
+                      f"the qdrant target needs a running Qdrant server.")
 
         if env.ollama_up:
             if env.ollama_models:
@@ -705,7 +716,7 @@ class ThicketWindow(QMainWindow):
             self._log(f"Ollama models: {models or '(none pulled)'}")
         else:
             self._log(f"Ollama: DOWN ({env.ollama_error or 'no response'}) — "
-                      f"LightRAG stage unavailable.")
+                      f"graph stage and ASK unavailable.")
 
         pg_state = ("UP" if env.pg_up
                     else f"DOWN ({env.pg_error or 'no response'}) — set PG* env")
@@ -748,13 +759,21 @@ class ThicketWindow(QMainWindow):
         )
         self._refresh_status_target()
 
+    def _service_port(self, target: str) -> int | None:
+        """PORT field for HOST/PORT targets; None (the target's own
+        default) for the rest."""
+        return self.svc_port_spin.value() if target in self._TARGET_PORTS else None
+
     def _current_target(self) -> str:
         idx = self.target_combo.currentIndex()
         return self._target_keys[idx] if 0 <= idx < len(self._target_keys) else "qdrant"
 
-    # Default port per service-backed target; env-driven connection
-    # hints for the rest.
-    _TARGET_PORTS = {"qdrant": 6333, "weaviate": 8080}
+    # Default port per HOST/PORT target (from the registry); env-driven
+    # connection hints for the rest.
+    from .vector_stores import TARGETS as _TARGETS
+    _TARGET_PORTS = {k: s.default_port for k, s in _TARGETS.items()
+                     if s.default_port}
+    del _TARGETS
     _ENV_HINTS = {
         "pgvector": "env: PGHOST / PGPORT / PGUSER / PGPASSWORD / PGDATABASE (or PGDSN)",
         "mariadb": ("env: MARIADB_HOST / MARIADB_PORT / MARIADB_USER / "
@@ -857,12 +876,14 @@ class ThicketWindow(QMainWindow):
         spec = TARGETS.get(target)
         if spec is None:
             return f"unknown target '{target}'"
-        if self.env is not None and spec.service == "qdrant" and not self.env.qdrant_up:
-            return f"Qdrant service unreachable at " \
-                   f"{self.svc_host_edit.text()}:{self.svc_port_spin.value()}"
         missing = [m for m in spec.modules if not self.env.modules.get(m, False)] \
             if self.env else list(spec.modules)
-        return f"missing modules: {', '.join(missing)}"
+        if missing:
+            return f"missing modules: {', '.join(missing)}"
+        if target in self._TARGET_PORTS:
+            return (f"{spec.label} unreachable at "
+                    f"{self.svc_host_edit.text()}:{self.svc_port_spin.value()}")
+        return f"{spec.label} unreachable — check its connection environment"
 
     @staticmethod
     def _preferred_llm(models: list[str]) -> str:
@@ -883,18 +904,20 @@ class ThicketWindow(QMainWindow):
     def _populate_queue(self, files: list[Path]):
         self.queue_table.setRowCount(0)
         self._row_for_path.clear()
+        in_dir = expand_path(self.in_path_edit.text().strip())
         for row, filepath in enumerate(files):
             self.queue_table.insertRow(row)
             try:
-                size = filepath.stat().st_size
-                if size < 1_048_576:
-                    size_txt = f"{size / 1024:.0f}K"
-                else:
-                    size_txt = f"{size / 1_048_576:.1f}M"
+                size_txt = _size_text(filepath.stat().st_size)
             except OSError:
                 size_txt = "?"
+            # Path inside IN: same-named files in subfolders stay apart.
+            try:
+                shown = filepath.relative_to(in_dir).as_posix()
+            except ValueError:
+                shown = filepath.name
             for col, text in (
-                (0, filepath.name), (1, filepath.suffix.lstrip(".").upper()),
+                (0, shown), (1, filepath.suffix.lstrip(".").upper()),
                 (2, size_txt), (3, "QUEUED"), (4, ""),
             ):
                 item = QTableWidgetItem(text)
@@ -906,7 +929,7 @@ class ThicketWindow(QMainWindow):
 
     @Slot()
     def _scan(self):
-        in_dir = Path(self.in_path_edit.text()).expanduser()
+        in_dir = expand_path(self.in_path_edit.text().strip())
         if not in_dir.is_dir():
             self._log(f"ERROR: Input directory does not exist: {in_dir}")
             return
@@ -941,8 +964,8 @@ class ThicketWindow(QMainWindow):
         if self.worker is not None and self.worker.isRunning():
             return
 
-        in_dir = Path(self.in_path_edit.text()).expanduser()
-        vault_dir = Path(self.vault_path_edit.text()).expanduser()
+        in_dir = expand_path(self.in_path_edit.text().strip())
+        vault_dir = expand_path(self.vault_path_edit.text().strip())
 
         if not in_dir.is_dir():
             self._log(f"ERROR: Input directory does not exist: {in_dir}")
@@ -966,6 +989,7 @@ class ThicketWindow(QMainWindow):
         use_vector = target != "obsidian"    # a vector TARGET adds indexing
         use_graph = self.stage_graph_check.isChecked()
         use_minio = self.stage_minio_check.isChecked()
+        graph_engine = self.graph_engine_combo.currentText().lower()
 
         if not (use_vault or use_vector or use_graph or use_minio
                 or self.fs_archive_check.isChecked()):
@@ -984,11 +1008,12 @@ class ThicketWindow(QMainWindow):
             ),
             (
                 use_graph,
-                self.env.graph_ready if self.env else True,
+                self.env.graph_ready(graph_engine) if self.env else True,
                 "Ollama service unreachable"
                 if self.env and not self.env.ollama_up
-                else "lightrag not installed (pip install 'thicket[graph]')",
-                "LightRAG Stage Unavailable",
+                else f"{graph_engine} not installed "
+                     f"(pip install 'thicket[{'graph' if graph_engine == 'lightrag' else graph_engine}]')",
+                "Graph Stage Unavailable",
                 "Uncheck it or fix the environment.",
             ),
         )
@@ -1011,7 +1036,7 @@ class ThicketWindow(QMainWindow):
             input_dir=in_dir,
             vault_dir=vault_dir,
             qdrant_host=self.svc_host_edit.text().strip() or "localhost",
-            qdrant_port=self.svc_port_spin.value(),
+            qdrant_port=self._service_port(target),
             collection=self.collection_edit.text().strip() or "second_brain",
             embed_model=self.embed_combo.currentText(),
             chunk_size=self.chunk_knob.intValue(),
@@ -1020,13 +1045,21 @@ class ThicketWindow(QMainWindow):
             target=target if use_vector else "obsidian",
             use_qdrant=use_vector,
             use_lightrag=use_graph,
+            use_minio=use_minio,
+            use_fs_archive=self.fs_archive_check.isChecked(),
+            graph_engine=graph_engine,
+            notes_dir=self.notes_dir_edit.text().strip() or "Ingested_Brain",
+            skip_unchanged=self.skip_unchanged_check.isChecked(),
+            max_mb=self.max_mb_spin.value(),
             ollama_llm=self.llm_combo.currentText().strip() or "llama3",
         )
 
-        # Sync the queue table with what the worker is about to process.
-        self._populate_queue(scan_files(in_dir, self._parse_extensions()))
+        # The worker processes exactly the files the queue shows (the
+        # FILTER extensions apply to both).
+        files = scan_files(in_dir, self._parse_extensions())
+        self._populate_queue(files)
 
-        self.worker = PipelineWorker(config)
+        self.worker = PipelineWorker(config, files)
         self.worker.log_msg.connect(self._log)
         self.worker.file_status.connect(self._on_file_status)
         self.worker.file_detail.connect(self._on_file_detail)
@@ -1077,10 +1110,10 @@ class ThicketWindow(QMainWindow):
             return
         self.search_worker = SearchWorker(
             query=query,
-            vault_dir=Path(self.vault_path_edit.text()).expanduser(),
+            vault_dir=expand_path(self.vault_path_edit.text().strip()),
             target=self._current_target(),
             host=self.svc_host_edit.text().strip() or "localhost",
-            port=self.svc_port_spin.value(),
+            port=self._service_port(self._current_target()),
             collection=self.collection_edit.text().strip() or "second_brain",
             embed_model=self.embed_combo.currentText(),
             top_k=self.topk_knob.intValue(),
@@ -1125,6 +1158,7 @@ class ThicketWindow(QMainWindow):
             question, target=target,
             collection=self.collection_edit.text().strip() or "second_brain",
             llm_model=self.llm_combo.currentText().strip() or "llama3",
+            embed_model=self.embed_combo.currentText(),
         )
         self.ask_worker.log_msg.connect(self._log)
         self.ask_worker.ask_done.connect(
@@ -1178,7 +1212,7 @@ def launch_gui(argv: list[str] | None = None) -> int:
     shutdown)."""
     import sys
 
-    app = QApplication(sys.argv if argv is None else argv)
+    app = QApplication(sys.argv if argv is None else ["thicket", *argv])
     window = ThicketWindow()
     window.show()
-    return sys.exit(app.exec())
+    return app.exec()

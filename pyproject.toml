@@ -1,13 +1,12 @@
-# pyproject.toml — Thicket v1.0
+# pyproject.toml — Thicket
 #
 # Super-ingest + RAG console: batch-import PDF / EPUB / Markdown /
-# plain-text into an Obsidian vault, a Qdrant vector store, and an
-# optional LightRAG knowledge graph — wrapped in the MMD3-style
-# PySide6 console UI (same visual lineage as OpenTranscode).
+# plain text and source files into an Obsidian vault, any of ten
+# vector stores, and an optional knowledge graph (LightRAG or
+# Graphify) — wrapped in the MMD3-style PySide6 console UI (same
+# visual lineage as OpenTranscode).
 #
-# Publish with:
-#   python -m build
-#   twine upload dist/*
+# Build a wheel/sdist with: python -m build
 
 [build-system]
 requires = ["setuptools>=68.0", "wheel"]
@@ -15,8 +14,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "thicket"
-version = "1.8.1"
-description = "Super-ingest + RAG console: documents -> Obsidian + Qdrant + LightRAG, with a PySide6 GUI"
+version = "1.9.0"
+description = "Super-ingest + RAG console: documents -> Obsidian notes + ten vector stores + knowledge graphs, with a PySide6 GUI"
 readme = "README.md"
 requires-python = ">=3.12"
 license = { text = "AGPL-3.0-or-later" }
@@ -51,7 +50,7 @@ classifiers = [
     "Topic :: Text Processing :: Indexing",
     "Typing :: Typed",
 ]
-# Core dependency is intentionally ONLY the GUI toolkit — the app
+# The core dependency is only the GUI toolkit — the app
 # launches and probes even on a bare system, reporting exactly which
 # ingest extras are missing. Heavy pipelines deps live in extras so
 # a "vault-only" install (no vector DB, no graph) stays lightweight.
@@ -112,10 +111,10 @@ dev = [
 ]
 
 [project.urls]
-Homepage = "https://git.dcos.net/dcosnet/Thicket"
-Repository = "https://git.dcos.net/dcosnet/Thicket"
-Documentation = "https://git.dcos.net/dcosnet/Thicket/blob/main/README.md"
-"Bug Tracker" = "https://git.dcos.net/dcosnet/Thicket/issues"
+Homepage = "https://github.com/dcosnet/Thicket"
+Repository = "https://github.com/dcosnet/Thicket"
+Documentation = "https://github.com/dcosnet/Thicket/blob/main/README.md"
+"Bug Tracker" = "https://github.com/dcosnet/Thicket/issues"
 
 [project.scripts]
 # Console entry point — `thicket` command after `pip install thicket`

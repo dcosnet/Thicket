@@ -36,8 +36,10 @@
 #   scripts/bootstrap_sources.sh --force-source  # build native too
 #   scripts/bootstrap_sources.sh --update        # git pull + reinstall
 #
-# Native build deps (auto-installed via pacman when missing, sudo):
-#   git gcc make cmake rustup postgresql-libs
+# Build tools: git, gcc and make must be on PATH (the script checks and
+# stops with the list of missing ones; it never installs system
+# packages). Native source builds (--force-source) also need cmake,
+# a Rust toolchain and the Postgres client libraries.
 
 set -euo pipefail
 
@@ -94,15 +96,15 @@ PACKAGES=(
     "PySide6|https://code.qt.io/pyside/pyside-setup.git|PySide6||wheel|PySide6|the console GUI toolkit"
 )
 
-# ── native build tools via pacman (skipped when present) ─────────────
-required_tools=(git gcc make)
+# ── build tools: checked, never installed ────────────────────────────
+required_tools=(git gcc make python3)
 missing=()
 for tool in "${required_tools[@]}"; do
     command -v "$tool" >/dev/null 2>&1 || missing+=("$tool")
 done
 if [ "${#missing[@]}" -gt 0 ]; then
-    log "installing build tools via pacman: ${missing[*]}"
-    sudo pacman -S --needed "${missing[@]}"
+    warn "missing build tools: ${missing[*]} — install them with your package manager and re-run"
+    exit 1
 fi
 
 # ── project selection ─────────────────────────────────────────────────
@@ -188,7 +190,7 @@ sync_repo() {
             mv "$stage" "$dir"
             echo "cloned"
         else
-            rm -rf "$stage"
+            rm -rf "${stage:?}"
             echo "clone-failed"
         fi
         return
@@ -203,7 +205,7 @@ sync_repo() {
             mv "$stage" "$dir"
             echo "recloned"
         else
-            rm -rf "$stage"
+            rm -rf "${stage:?}"
             echo "clone-failed"
         fi
         return
