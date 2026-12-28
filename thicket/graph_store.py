@@ -50,7 +50,10 @@ def _resolve_ollama_binding():
             f"(found complete={complete!r}, embed={embed!r}) — pin "
             "lightrag-hku to a release matching this code"
         )
-    return getattr(_ollama_mod, complete), getattr(_ollama_mod, embed)
+    # lightrag wraps its embed function with a fixed 1024 dimensions; the
+    # plain function is in .func (nomic-embed-text returns 768).
+    embed_fn = getattr(_ollama_mod, embed)
+    return getattr(_ollama_mod, complete), getattr(embed_fn, "func", embed_fn)
 
 
 class LightRAGGraphStore:

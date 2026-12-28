@@ -1,5 +1,22 @@
 # Changelog
 
+## 1.9.1 — LightRAG index, install locations
+
+### Fixed
+- Graph engine LightRAG: the vector index could not be saved with
+  `nomic-embed-text`. LightRAG's Ollama function is fixed to 1024
+  dimensions and the model returns 768; Thicket now passes the plain
+  function with the real size.
+
+### Docs
+- README and QUICKSTART describe the system install: `/opt/Thicket`
+  with `/usr/bin/thicket` (what the OscillateOS spell installs), next
+  to the `/mnt/AI` venv setup.
+- CHANGELOG 1.9.0 wording (DuckDB vss line).
+- QUICKSTART: the `~/.local/bin/thicket` and `/mnt/AI/tools/bin/thicket`
+  launchers come from `scripts/bootstrap_sources.sh`; the plain pip
+  steps write none.
+
 ## 1.9.0 — every control does what it says
 
 ### Fixed
@@ -41,7 +58,7 @@
   SHOW / EXPLAIN / DESCRIBE, no data-changing keyword) before vanna's
   runner reaches the database. Before, "read-only" was only a request
   in the prompt.
-- DuckDB no longer runs INSTALL vss (a runtime download of a binary
+- DuckDB does not run INSTALL vss (a runtime download of a binary
   extension); vss is loaded only when already installed.
 - DuckDB / sqlite-vec collection names are quoted identifiers.
 

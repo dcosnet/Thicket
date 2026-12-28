@@ -12,26 +12,55 @@ through the standing library.)
 
 ## 1. Install
 
+Two ways in. They do not share an interpreter, so pick one.
+
+**System install** (what the OscillateOS spell does): the program goes
+to `/opt/Thicket`, the `thicket` command to `/usr/bin`, and it runs on
+the system Python. The console needs PySide6; the readiness probe names
+any ingest extra the system Python lacks.
+
 ```bash
 git clone https://github.com/dcosnet/Thicket.git
 cd Thicket
-# one venv, in the AI tree (scripts/bootstrap_sources.sh creates it too)
+sudo install -d /opt/Thicket
+sudo cp -a thicket /opt/Thicket/
+sudo install -m 755 thicket.py /opt/Thicket/thicket.py
+printf '#!/bin/sh\nexec python3 /opt/Thicket/thicket.py "$@"\n' | sudo tee /usr/bin/thicket >/dev/null
+sudo chmod 755 /usr/bin/thicket
+thicket --dry-run
+```
+
+Remove it with `sudo rm -rf /opt/Thicket /usr/bin/thicket`.
+
+**AI workstation venv** (every extra, one environment under `/mnt/AI`):
+
+```bash
+git clone https://github.com/dcosnet/Thicket.git
+cd Thicket
+scripts/bootstrap_sources.sh      # venv + dependencies + launchers
+```
+
+The bootstrap builds `/mnt/AI/runtime/thicket-venv` and writes two
+launchers that use it: `/mnt/AI/tools/bin/thicket` and
+`~/.local/bin/thicket`. Plain pip into the same venv works too, but
+writes no launchers:
+
+```bash
 python3 -m venv /mnt/AI/runtime/thicket-venv
 /mnt/AI/runtime/thicket-venv/bin/pip install -e ".[ingest]"    # parsers + FastEmbed + Qdrant client
 /mnt/AI/runtime/thicket-venv/bin/pip install -e ".[graph]"     # optional: LightRAG stage
 ```
 
-That's it for setup — ONE venv, always. From here on:
+From here on:
 
 ```bash
-thicket                         # anywhere — ~/.local/bin command
+thicket                         # ~/.local/bin launcher (bootstrap)
+/mnt/AI/tools/bin/thicket       # AI-tree launcher (bootstrap)
 /mnt/AI/runtime/thicket-venv/bin/python thicket.py     # explicit interpreter
-/mnt/AI/tools/bin/thicket       # AI-tree launcher
 ```
 
 (A bare `python thicket.py` uses the system interpreter, which cannot
-see the venv — Python's rule. The `thicket` command exists so you
-never need to think about it.)
+see the venv — Python's rule.)
 
 ## 2. Services (optional — depends on your vector target)
 

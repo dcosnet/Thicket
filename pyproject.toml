@@ -14,7 +14,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "thicket"
-version = "1.9.0"
+version = "1.9.1"
 description = "Super-ingest + RAG console: documents -> Obsidian notes + ten vector stores + knowledge graphs, with a PySide6 GUI"
 readme = "README.md"
 requires-python = ">=3.12"

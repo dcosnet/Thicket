@@ -16,5 +16,5 @@ OpenTranscode). A headless CLI path (``thicket --ingest ... --vault
 ...``) drives the exact same core modules without Qt.
 """
 
-__version__ = "1.9.0"
+__version__ = "1.9.1"
 __all__ = ["__version__"]

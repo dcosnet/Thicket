@@ -142,7 +142,12 @@ Ingestion preserves what makes technical documents useful:
 
 ## Install
 
-**One venv, always**: `/mnt/AI/runtime/thicket-venv` is the single environment.
+**System install** (OscillateOS spell, or by hand as in
+[QUICKSTART.md](QUICKSTART.md)): the `thicket/` package and
+`thicket.py` go to `/opt/Thicket`, and `/usr/bin/thicket` runs
+`/opt/Thicket/thicket.py` on the system Python.
+
+**AI workstation venv** — `/mnt/AI/runtime/thicket-venv` is the single environment: `/mnt/AI/runtime/thicket-venv` is the single environment.
 The source-anchored bootstrap mirrors every dependency as a git
 checkout under `/mnt/AI/distfiles/git/`, builds them into that same
 venv, and drops a launcher in `/mnt/AI/tools/bin`:
@@ -205,9 +210,11 @@ python thicket.py --ask "which document has the most chunks?" --target pgvector
 
 **Probe & report**: `python thicket.py --dry-run` · `--version`
 
-Three interchangeable entry points share one environment: the `thicket`
-command (installed to `~/.local/bin` by the bootstrap — works from any
-directory), `/mnt/AI/tools/bin/thicket`, and `/mnt/AI/runtime/thicket-venv/bin/python thicket.py`.
+With the venv, three interchangeable entry points share one environment:
+the `thicket` command (written to `~/.local/bin` by the bootstrap — works
+from any directory), `/mnt/AI/tools/bin/thicket`, and
+`/mnt/AI/runtime/thicket-venv/bin/python thicket.py`. A system install
+has one: `/usr/bin/thicket`.
 A bare `python thicket.py` uses the system interpreter, which cannot see
 the venv — that is Python's rule, not a Thicket setting.
 
